@@ -320,6 +320,16 @@ mod tests {
         assert_eq!(Status::Unpacking { engine: "x".into() }.action(), "");
     }
 
+    /// The approved engine in the repo (data/engines.txt, published with releases) must verify
+    /// against the key built into Bare, or no installed copy would ever offer it.
+    #[test]
+    fn approved_engine_is_signed() {
+        let Ok(text) = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/data/engines.txt")) else { return };
+        let release = update::parse_signed(Kind::Engine, &text, "windows-x86_64", &update::public_key()).expect("data/engines.txt doesn't verify");
+        assert!(release.url.starts_with("https://cef-builds.spotifycdn.com/"), "{}", release.url);
+        assert!(engine_files::version_of_archive(release.url.rsplit('/').next().unwrap_or("").replace("%2B", "+").as_str()).is_some());
+    }
+
     #[test]
     fn engine_manifests_are_not_app_manifests() {
         use ed25519_dalek::{Signer, SigningKey};

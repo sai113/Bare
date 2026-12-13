@@ -4,8 +4,10 @@
 use cef::*;
 
 /// A DNS-over-HTTPS provider: (id, name, URL template).
+/// The templates are the ones Chromium itself uses for these providers (net/dns/public/
+/// doh_provider_entry.cc).
 pub const DNS_PROVIDERS: [(&str, &str, &str); 8] = [
-    ("cloudflare", "Cloudflare (1.1.1.1)", "https://chromium.dns.cloudflare.com/dns-query"),
+    ("cloudflare", "Cloudflare (1.1.1.1)", "https://chrome.cloudflare-dns.com/dns-query"),
     ("google", "Google (Public DNS)", "https://dns.google/dns-query{?dns}"),
     ("quad9", "Quad9 (9.9.9.9)", "https://dns.quad9.net/dns-query"),
     ("adguard", "AdGuard (also blocks ads)", "https://dns.adguard-dns.com/dns-query"),
@@ -48,6 +50,31 @@ impl Dns {
             Dns::Provider(id) => id.clone(),
             Dns::Custom(url) => format!("custom:{url}"),
         }
+    }
+
+    /// What to call it in messages: "Cloudflare (1.1.1.1)", "that provider".
+    pub fn name(&self) -> &str {
+        match self {
+            Dns::Provider(id) => DNS_PROVIDERS.iter().find(|(p, ..)| p == id).map_or("that provider", |(_, name, _)| name),
+            _ => "that provider",
+        }
+    }
+
+    /// For a fixed provider: a URL that asks it, over DNS-over-HTTPS, for example.com's address.
+    /// Bare tries it before switching, because if the provider can't be reached, no site loads.
+    pub fn test_url(&self) -> Option<String> {
+        let template = match self {
+            Dns::Provider(id) => DNS_PROVIDERS.iter().find(|(p, ..)| p == id)?.2,
+            Dns::Custom(url) => url.as_str(),
+            Dns::Off | Dns::Automatic => return None,
+        };
+        // RFC 8484 GET: a DNS query for example.com (type A), base64url without padding.
+        const QUERY: &str = "AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE";
+        Some(match template.split_once("{?dns}") {
+            Some((base, _)) => format!("{base}?dns={QUERY}"),
+            None if template.contains('?') => format!("{template}&dns={QUERY}"),
+            None => format!("{template}?dns={QUERY}"),
+        })
     }
 
     /// Chromium's `dns_over_https.mode` and `dns_over_https.templates`.
@@ -107,6 +134,11 @@ impl Proxy {
 
 fn host_part(rest: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or("")
+}
+
+/// Is `body` a DNS answer to Bare's test query (ID 0, the "response" flag set)?
+pub fn is_dns_answer(body: &[u8]) -> bool {
+    body.len() >= 12 && body[0] == 0 && body[1] == 0 && body[2] & 0x80 != 0
 }
 
 /// A DoH template: https:// with a host.
@@ -190,6 +222,26 @@ pub fn apply_proxy(ctx: &RequestContext, proxy: &Proxy) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_test_urls() {
+        let q = "?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE";
+        assert_eq!(Dns::Provider("cloudflare".into()).test_url().unwrap(), format!("https://chrome.cloudflare-dns.com/dns-query{q}"));
+        assert_eq!(Dns::Provider("google".into()).test_url().unwrap(), format!("https://dns.google/dns-query{q}"));
+        assert_eq!(Dns::Custom("https://doh.test/q?key=1".into()).test_url().unwrap(), format!("https://doh.test/q?key=1&{}", &q[1..]));
+        assert_eq!(Dns::Automatic.test_url(), None);
+        assert_eq!(Dns::Off.test_url(), None);
+        // Every built-in provider has a usable template.
+        for (id, name, template) in DNS_PROVIDERS {
+            assert!(valid_doh(template), "{id}");
+            assert_eq!(Dns::Provider(id.into()).name(), name);
+            assert!(Dns::Provider(id.into()).test_url().is_some_and(|u| u.contains("?dns=") && !u.contains('{')), "{id}");
+        }
+        // A real answer (ID 0, response flag) versus anything else.
+        assert!(is_dns_answer(&[0, 0, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]));
+        assert!(!is_dns_answer(b"<html>blocked</html>"));
+        assert!(!is_dns_answer(&[0, 0, 0x01, 0x00]));
+    }
 
     #[test]
     fn dns_round_trip() {

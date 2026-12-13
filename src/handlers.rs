@@ -86,6 +86,9 @@ wrap_client! {
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(Permissions::new())
         }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(Dialogs::new())
+        }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(LifeSpan::new())
         }
@@ -339,6 +342,73 @@ wrap_find_handler! {
             ui::with_ui(move |ui| ui.on_find_result(id, count, active_match_ordinal, final_update == 1));
         }
     }
+}
+
+// alert(), confirm(), prompt() and "Leave this page?": CEF shows nothing for these in Bare's
+// windows (and the page would wait forever), so they become a bar under the toolbar.
+wrap_jsdialog_handler! {
+    struct Dialogs;
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(b), Some(cb)) = (browser, callback) else { return 0 };
+            let kind = if dialog_type == JsdialogType::ALERT {
+                ui::DialogKind::Alert
+            } else if dialog_type == JsdialogType::CONFIRM {
+                ui::DialogKind::Confirm
+            } else {
+                ui::DialogKind::Prompt
+            };
+            let dialog = ui::PageDialog {
+                kind,
+                site: dialog_site(&text(origin_url)),
+                message: text(message_text),
+                default_text: text(default_prompt_text),
+                callback: cb.clone(),
+            };
+            let id = b.identifier();
+            ui::with_ui(move |ui| ui.on_page_dialog(id, dialog));
+            1
+        }
+
+        fn on_before_unload_dialog(&self, browser: Option<&mut Browser>, message_text: Option<&CefString>, _is_reload: ::std::os::raw::c_int, callback: Option<&mut JsdialogCallback>) -> ::std::os::raw::c_int {
+            let (Some(b), Some(cb)) = (browser, callback) else { return 0 };
+            let page = shared().page_url.get(&b.identifier()).cloned().unwrap_or_default();
+            let dialog = ui::PageDialog {
+                kind: ui::DialogKind::Leave,
+                site: dialog_site(&page),
+                message: text(message_text),
+                default_text: String::new(),
+                callback: cb.clone(),
+            };
+            let id = b.identifier();
+            ui::with_ui(move |ui| ui.on_page_dialog(id, dialog));
+            1
+        }
+
+        fn on_reset_dialog_state(&self, browser: Option<&mut Browser>) {
+            let Some(b) = browser else { return };
+            let id = b.identifier();
+            ui::with_ui(move |ui| ui.on_dialog_reset(id));
+        }
+    }
+}
+
+/// Who a dialog comes from, as shown on the bar: the site's host, or "Bare" for Bare's own pages.
+fn dialog_site(origin: &str) -> String {
+    if origin.is_empty() || pages::is_page_url(origin) {
+        return "Bare".into();
+    }
+    url::host(&origin.to_ascii_lowercase()).filter(|h| !h.is_empty()).unwrap_or("This page").to_string()
 }
 
 wrap_permission_handler! {

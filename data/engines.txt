@@ -1,0 +1,5 @@
+engine=156.0.7+g47dbc1d+chromium-156.0.8078.17
+windows-x86_64.url=https://cef-builds.spotifycdn.com/cef_binary_156.0.7%2Bg47dbc1d%2Bchromium-156.0.8078.17_windows64_minimal.tar.bz2
+windows-x86_64.sha256=81ed0be65efe89013c354ce60f3d694958a613891a46efee2f3a25d5af8fdca0
+windows-x86_64.size=174668703
+windows-x86_64.signature=c3cf95a06bd3314c0c51c71e2064bbdb525ffb18f3a51c7a30387ae5526e706a3a308b2681492fbdc02319481f4914704bfcd8c2f077d522d64afaa1873c8e06

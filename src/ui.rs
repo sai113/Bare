@@ -193,6 +193,9 @@ enum Action {
     UpdateRestart,
     PermissionAllow,
     PermissionBlock,
+    /// OK / Cancel on the bar for a page's alert, confirm, prompt or "Leave this page?".
+    DialogOk,
+    DialogCancel,
     PictureInPicture,
     HistoryPage,
     BookmarksPage,
@@ -285,6 +288,25 @@ struct PendingLogin {
     password: String,
 }
 
+/// A dialog a page opened: shown as a bar under the toolbar, answered with OK or Cancel.
+pub struct PageDialog {
+    pub kind: DialogKind,
+    /// Who is asking: the site's host, or "Bare" for Bare's own pages.
+    pub site: String,
+    pub message: String,
+    pub default_text: String,
+    pub callback: JsdialogCallback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    /// "Leave this page?" (the page's beforeunload handler).
+    Leave,
+}
+
 enum Reply {
     Media(MediaAccessCallback, u32),
     Prompt(PermissionPromptCallback, u64),
@@ -354,6 +376,9 @@ struct Tab {
     page: Option<Page>,
     /// Permission requests waiting for an answer, oldest first.
     prompts: VecDeque<PermissionRequest>,
+    /// A dialog the page is waiting on (its scripts are paused until it's answered), and a
+    /// number that changes with each new one.
+    dialog: Option<(u64, PageDialog)>,
     /// The page's process and its private memory (bytes), sampled every few seconds.
     pid: Option<u32>,
     memory: Option<u64>,
@@ -462,6 +487,15 @@ pub struct Ui {
     context: Option<RequestContext>,
     private: bool,
     /// "<site> wants to use your camera" bar with Allow / Block.
+    /// "<site> says: …" [text field] [OK] [Cancel]: a page's alert, confirm or prompt.
+    dialog_bar: Panel,
+    dialog_text: LabelButton,
+    dialog_field: Textfield,
+    dialog_ok: LabelButton,
+    dialog_cancel: LabelButton,
+    /// The dialog the bar shows (its number), so typing in the field isn't reset on refresh.
+    dialog_shown: Cell<u64>,
+    next_dialog: u64,
     prompt_bar: Panel,
     prompt_text: LabelButton,
     /// Answers given this session: (origin, permissions, is media) -> allowed.
@@ -637,6 +671,24 @@ impl Ui {
         View::from(&save_bar).set_background_color(0x402563EB);
         View::from(&save_bar).set_visible(0);
 
+        // Page dialog bar: "<site> says: …" [text field, for prompt()] [OK] [Cancel]
+        let (dialog_bar, dialog_layout) = row(8);
+        let dialog_text = label("");
+        let dialog_field = textfield_create(Some(&mut DialogField::new())).expect("textfield");
+        let dialog_ok = button("OK", Action::DialogOk, "");
+        let dialog_cancel = button("Cancel", Action::DialogCancel, "");
+        for v in [View::from(&dialog_text), View::from(&dialog_field), View::from(&dialog_ok), View::from(&dialog_cancel)] {
+            add(&dialog_bar, v);
+        }
+        if let Some(l) = dialog_layout {
+            l.set_flex_for_view(Some(&mut View::from(&dialog_text)), 1);
+        }
+        View::from(&dialog_text).set_background_color(0);
+        dialog_text.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        View::from(&dialog_field).set_visible(0);
+        View::from(&dialog_bar).set_background_color(0x402563EB);
+        View::from(&dialog_bar).set_visible(0);
+
         // Find bar: [search field][3 of 12][↑][↓][✕]
         let (find_bar, find_layout) = row(4);
         let find_field = textfield_create(Some(&mut FindField::new())).expect("textfield");
@@ -662,6 +714,7 @@ impl Ui {
         let (bookmark_bar, _) = row(2);
         add(&panel, &bookmark_bar);
         add(&panel, &prompt_bar);
+        add(&panel, &dialog_bar);
         add(&panel, &save_bar);
         add(&panel, &find_bar);
 
@@ -714,6 +767,13 @@ impl Ui {
             client,
             context,
             private,
+            dialog_bar,
+            dialog_text,
+            dialog_field,
+            dialog_ok,
+            dialog_cancel,
+            dialog_shown: Cell::new(0),
+            next_dialog: 1,
             prompt_bar,
             prompt_text,
             decisions: HashMap::new(),
@@ -809,6 +869,7 @@ impl Ui {
             close,
             page: None,
             prompts: VecDeque::new(),
+            dialog: None,
             pid: None,
             memory: None,
             recorded: String::new(),
@@ -864,6 +925,9 @@ impl Ui {
         // Bare thinking the window is closing, or this tab close would close the window.
         CLOSING.set(false);
         let mut tab = self.tabs.remove(index);
+        if let Some((_, d)) = tab.dialog.take() {
+            d.callback.cont(0, None);
+        }
         if self.pending_login.as_ref().is_some_and(|p| p.tab == tab.id) {
             self.pending_login = None;
         }
@@ -941,6 +1005,8 @@ impl Ui {
             }
             Action::PermissionAllow => self.answer_permission(true),
             Action::PermissionBlock => self.answer_permission(false),
+            Action::DialogOk => self.answer_dialog(true),
+            Action::DialogCancel => self.answer_dialog(false),
             Action::TabMenu => self.show_tab_menu(),
             Action::HistoryPage => self.open_page(Page::History),
             Action::BookmarksPage => self.open_page(Page::Bookmarks),
@@ -1667,12 +1733,18 @@ impl Ui {
                     "custom" => None,
                     mode => Some(network::Dns::parse(mode)),
                 };
-                match dns.map(|d| (network::apply_dns(&d), d)) {
-                    Some((Ok(()), dns)) => {
-                        settings::update(|s| s.dns = dns);
-                        pages::set_notice("");
+                match dns {
+                    // A fixed provider: if it can't be reached, no site would load. Ask it for
+                    // example.com first and only switch if it answers.
+                    Some(dns) if dns.test_url().is_some() => {
+                        let url = dns.test_url().unwrap_or_default();
+                        pages::set_notice(&format!("Checking {}\u{2026}", dns.name()));
+                        update::fetch_with_progress(&url, update::Sink::Memory(Vec::new()), |_| {}, move |result| {
+                            let answered = matches!(&result, Ok(update::Sink::Memory(body)) if network::is_dns_answer(body));
+                            with_ui(move |ui| ui.finish_dns_change(dns, answered));
+                        });
                     }
-                    Some((Err(e), _)) => pages::set_notice(&format!("Couldn\u{2019}t change secure DNS ({e}).")),
+                    Some(dns) => self.finish_dns_change(dns, true),
                     None => pages::set_notice("That isn\u{2019}t a valid secure DNS address. It must start with https://."),
                 }
             }
@@ -1711,8 +1783,23 @@ impl Ui {
                 bookmarks::remove(param("url"));
                 self.rebuild_bookmarks_bar();
             }
-            (Some(Page::Bookmarks), "bm-rename") => {
-                bookmarks::rename(param("url"), param("title"));
+            (Some(Page::Bookmarks), "bm-edit") => {
+                match bookmarks::edit(param("url"), param("title"), param("newUrl"), param("folder")) {
+                    Ok(()) => pages::set_notice(""),
+                    Err(e) => pages::set_notice(&e),
+                }
+                self.rebuild_bookmarks_bar();
+            }
+            (Some(Page::Bookmarks), "bm-folder-rename") => {
+                match bookmarks::rename_folder(param("folder"), param("name")) {
+                    Ok(()) => pages::set_notice(""),
+                    Err(e) => pages::set_notice(&e),
+                }
+                self.rebuild_bookmarks_bar();
+            }
+            (Some(Page::Bookmarks), "bm-folder-delete") => {
+                let n = bookmarks::delete_folder(param("folder"));
+                pages::set_notice(&format!("Deleted the folder and {n} bookmark{}.", if n == 1 { "" } else { "s" }));
                 self.rebuild_bookmarks_bar();
             }
             (Some(Page::Bookmarks), "bm-import") => {
@@ -1772,6 +1859,26 @@ impl Ui {
             self.refresh_pages(page);
         }
         self.refresh();
+    }
+
+    /// Switches secure DNS once a fixed provider has answered Bare's test query (`reachable`);
+    /// otherwise keeps the current setting and says why.
+    fn finish_dns_change(&mut self, dns: network::Dns, reachable: bool) {
+        if !reachable {
+            pages::set_notice(&format!(
+                "Couldn\u{2019}t reach {} from this network, so Bare kept your current setting (otherwise no site would load). Try another provider, or Automatic.",
+                dns.name()
+            ));
+        } else {
+            match network::apply_dns(&dns) {
+                Ok(()) => {
+                    settings::update(|s| s.dns = dns);
+                    pages::set_notice("");
+                }
+                Err(e) => pages::set_notice(&format!("Couldn\u{2019}t change secure DNS ({e}).")),
+            }
+        }
+        self.refresh_pages(Page::Settings);
     }
 
     fn clear_cookies_and_cache(&self) {
@@ -2085,8 +2192,12 @@ Memory usage: {}", memory::format_bytes(bytes)));
     pub fn on_closed(&mut self, browser_id: i32) {
         let Some(i) = self.tabs.iter().position(|t| t.browser_id() == Some(browser_id)) else { return };
         if is_closing() {
-            for request in self.tabs.remove(i).prompts {
+            let tab = self.tabs.remove(i);
+            for request in tab.prompts {
                 request.answer(false);
+            }
+            if let Some((_, d)) = tab.dialog {
+                d.callback.cont(0, None);
             }
         } else {
             // Closed by the page itself (window.close()).
@@ -2136,9 +2247,91 @@ Memory usage: {}", memory::format_bytes(bytes)));
         self.refresh_prompt_bar();
     }
 
+    // ---- page dialogs (alert, confirm, prompt, "Leave this page?") ----
+
+    /// A page opened a dialog. Its scripts wait until the bar is answered.
+    pub fn on_page_dialog(&mut self, browser_id: i32, dialog: PageDialog) {
+        let serial = self.next_dialog;
+        self.next_dialog += 1;
+        let Some(t) = self.tab_for_browser(browser_id) else {
+            dialog.callback.cont(0, None);
+            return;
+        };
+        if let Some((_, old)) = t.dialog.replace((serial, dialog)) {
+            old.callback.cont(0, None);
+        }
+        let is_active = self.tabs.get(self.active).is_some_and(|t| t.browser_id() == Some(browser_id));
+        self.refresh();
+        if is_active {
+            self.focus_dialog();
+        }
+    }
+
+    /// The page navigated or closed: any dialog it had open no longer matters.
+    pub fn on_dialog_reset(&mut self, browser_id: i32) {
+        if let Some((_, d)) = self.tab_for_browser(browser_id).and_then(|t| t.dialog.take()) {
+            d.callback.cont(0, None);
+            self.refresh();
+        }
+    }
+
+    fn focus_dialog(&self) {
+        match self.tabs.get(self.active).and_then(|t| t.dialog.as_ref()).map(|(_, d)| d.kind) {
+            Some(DialogKind::Prompt) => {
+                View::from(&self.dialog_field).request_focus();
+                self.dialog_field.select_all(0);
+            }
+            Some(_) => View::from(&self.dialog_ok).request_focus(),
+            None => {}
+        }
+    }
+
+    fn answer_dialog(&mut self, ok: bool) {
+        let input = CefString::from(&self.dialog_field.text()).to_string();
+        let Some((_, d)) = self.tabs.get_mut(self.active).and_then(|t| t.dialog.take()) else { return };
+        let input = (d.kind == DialogKind::Prompt && ok).then(|| CefString::from(input.as_str()));
+        d.callback.cont(ok as c_int, input.as_ref());
+        self.refresh();
+        self.focus_page();
+    }
+
+    /// Shows the active tab's dialog, if it has one.
+    fn refresh_dialog_bar(&self) {
+        let dialog = self.tabs.get(self.active).and_then(|t| t.dialog.as_ref());
+        View::from(&self.dialog_bar).set_visible(dialog.is_some() as _);
+        let Some((serial, d)) = dialog else { return };
+        // One line: messages can be long or contain line breaks.
+        let message: String = d.message.split_whitespace().collect::<Vec<_>>().join(" ");
+        let message: String = if message.chars().count() > 300 { message.chars().take(300).chain(['\u{2026}']).collect() } else { message };
+        let text = match d.kind {
+            DialogKind::Leave => format!("Leave this page? Changes you made on {} may not be saved.", d.site),
+            _ if message.is_empty() => format!("{} says:", d.site),
+            _ => format!("{} says: {message}", d.site),
+        };
+        self.dialog_text.set_text(Some(&CefString::from(text.as_str())));
+        Button::from(&self.dialog_text).set_tooltip_text(Some(&CefString::from(d.message.as_str())));
+        let (ok, cancel) = match d.kind {
+            DialogKind::Leave => ("Leave", Some("Stay")),
+            DialogKind::Alert => ("OK", None),
+            _ => ("OK", Some("Cancel")),
+        };
+        self.dialog_ok.set_text(Some(&CefString::from(ok)));
+        View::from(&self.dialog_cancel).set_visible(cancel.is_some() as _);
+        if let Some(c) = cancel {
+            self.dialog_cancel.set_text(Some(&CefString::from(c)));
+        }
+        View::from(&self.dialog_field).set_visible((d.kind == DialogKind::Prompt) as _);
+        // Fill in the page's suggested answer once, not on every refresh (that would undo typing).
+        if self.dialog_shown.get() != *serial {
+            self.dialog_shown.set(*serial);
+            self.dialog_field.set_text(Some(&CefString::from(d.default_text.as_str())));
+        }
+    }
+
     /// Shows the active tab's oldest pending request, if any.
     fn refresh_prompt_bar(&self) {
         self.refresh_save_bar();
+        self.refresh_dialog_bar();
         let message = self.tabs.get(self.active).and_then(|t| t.prompts.front()).map(PermissionRequest::message);
         View::from(&self.prompt_bar).set_visible(message.is_some() as _);
         if let Some(m) = message {
@@ -2376,6 +2569,33 @@ wrap_menu_model_delegate! {
         fn execute_command(&self, _menu_model: Option<&mut MenuModel>, command_id: c_int, _event_flags: EventFlags) {
             if let Ok(index) = usize::try_from(command_id - TAB_MENU_BASE) {
                 defer(move |ui| ui.select(index));
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct DialogField {}
+
+    impl ViewDelegate {}
+
+    impl TextfieldDelegate {
+        /// Enter answers OK, Esc cancels (in a page's prompt()).
+        fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> c_int {
+            let Some(e) = event else { return 0 };
+            if e.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            match e.windows_key_code {
+                0x0D => {
+                    with_ui(|ui| ui.act(Action::DialogOk));
+                    1
+                }
+                0x1B => {
+                    with_ui(|ui| ui.act(Action::DialogCancel));
+                    1
+                }
+                _ => 0,
             }
         }
     }

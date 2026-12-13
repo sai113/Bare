@@ -402,7 +402,7 @@ ManifestType: installer\nManifestVersion: {WINGET_SCHEMA}\n",
         dir.join(format!("{id}.locale.en-US.yaml")),
         format!(
             "{}PackageIdentifier: {id}\nPackageVersion: {version}\nPackageLocale: en-US\nPublisher: Bare contributors\n\
-PublisherUrl: {repo}\nPublisherSupportUrl: {repo}/issues\nPackageName: Bare\nPackageUrl: {repo}\nLicense: MIT\n\
+PublisherUrl: {repo}\nPublisherSupportUrl: {repo}/issues\nPrivacyUrl: {repo}/blob/main/PRIVACY.md\nPackageName: Bare\nPackageUrl: {repo}\nLicense: MIT\n\
 LicenseUrl: {repo}/blob/main/LICENSE\nCopyright: Copyright (c) 2026 Bare contributors\n\
 ShortDescription: A minimal, private web browser built on Chromium, with ad and tracker blocking built in.\n\
 Description: |-\n  Bare is a small Chromium browser written in Rust: tabs, an address bar, and nothing else.\n  \

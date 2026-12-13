@@ -2,6 +2,14 @@
 
 Each section becomes the notes of that version's GitHub release (`cargo xtask release` copies it into `dist/release-notes.md`). Write for people using Bare: what they'll notice, not how it was built.
 
+## 0.9.2
+
+- **Fixed: pages froze when they opened a pop-up message** (an alert, an "Are you sure?" confirmation, a question asking you to type something, or "Leave this page?"). Bare showed nothing and the page stopped responding. These now appear in a bar under the toolbar saying which site is asking, with OK and Cancel. This also fixes Delete and Rename on Bare's own pages (bookmarks, history, passwords).
+- **Edit bookmarks and folders** on `bare://bookmarks` (Ctrl+Shift+O): **Edit** changes a bookmark's name, address and folder (that's also how to move it), and each folder has **Rename** and **Delete folder**.
+- **Chromium 156 is available as an engine update** (Settings → About → Chromium engine → Update engine), for copies still on Chromium 154.
+- **Fixed: choosing Cloudflare (1.1.1.1) for secure DNS stopped every website from loading.** Bare had the wrong address for Cloudflare's service. If you chose Cloudflare, it works again after this update, with nothing to change.
+- **Secure DNS is checked before switching.** When you pick a provider in Settings → Network, Bare first asks it for one address. If it doesn't answer (a provider your network blocks, or a mistyped custom address), Bare keeps your current setting and says why, instead of leaving you with no working sites.
+
 ## 0.9.1
 
 - **Fixed:** allrecipes.com, people.com, investopedia.com and the same publisher's other sites showed only a "Please allow ads" page. They load normally again, with ads still blocked.

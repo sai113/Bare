@@ -142,8 +142,9 @@ fn bookmarks_json() -> String {
         .collect();
     let bar = settings::get().bookmarks_bar;
     format!(
-        "{{\"items\":[{}],\"sources\":[{}],\"bar\":{bar},\"notice\":{}}}",
+        "{{\"items\":[{}],\"folders\":[{}],\"sources\":[{}],\"bar\":{bar},\"notice\":{}}}",
         items.join(","),
+        bookmarks::folders().iter().map(|f| js_string(f)).collect::<Vec<_>>().join(","),
         sources.join(","),
         js_string(&notice())
     )
@@ -285,6 +286,8 @@ input[type=text]{font:inherit;color:inherit;background:var(--bg);border:1px soli
 input[type=text]:focus{outline:none;border-color:var(--accent)}.notice{color:var(--danger)}
 .day{font-weight:600;color:var(--muted);padding:14px 0 4px;font-size:12.5px}.time{width:56px;flex:none}a.name{color:var(--fg);text-decoration:none;display:block}a.name:hover{text-decoration:underline}
 .secret{font-family:ui-monospace,Consolas,monospace;color:var(--muted);user-select:all;max-width:40%;overflow-wrap:anywhere}
+.folder{display:flex;align-items:center;gap:8px}.folder input[type=text]{flex:1;max-width:none}
+.editing{align-items:flex-start}.form label{display:flex;align-items:center;gap:8px;margin:4px 0}.form label span{width:64px;color:var(--muted)}.form input[type=text]{flex:1;width:auto;max-width:none}
 .tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}.inline{display:flex;gap:6px;align-items:center;margin-left:auto}.notice-ok{margin-bottom:10px;color:var(--accent)}
 "#;
 
@@ -316,20 +319,64 @@ let t=0;document.addEventListener('input',ev=>{if(ev.target.id==='q'){clearTimeo
 "#;
 
 const BOOKMARKS_SCRIPT: &str = r#"
+let last=null,editing=null,renaming=null;
+const field=(value,placeholder)=>el('input',{type:'text',value:value||'',placeholder,spellcheck:false});
+const keys=(input,save,cancel)=>input.addEventListener('keydown',e=>{if(e.key==='Enter')save();if(e.key==='Escape')cancel()});
+const back=()=>{editing=null;renaming=null;render(last)};
+// A bookmark open for editing: name, address and folder.
+function editRow(b){
+  const name=field(b.title,'Name'),addr=field(b.url,'https://…'),folder=field(b.folder,'Empty: the bookmarks bar. Sub-folders: Work/Docs');
+  folder.setAttribute('list','folders');
+  const save=()=>{editing=null;A('bm-edit',{url:b.url,title:name.value,newUrl:addr.value,folder:folder.value})};
+  for(const f of [name,addr,folder])keys(f,save,back);
+  setTimeout(()=>name.focus(),0);
+  return el('div',{className:'row editing'},el('div',{className:'grow form'},
+      el('label',{},el('span',{textContent:'Name'}),name),
+      el('label',{},el('span',{textContent:'Address'}),addr),
+      el('label',{},el('span',{textContent:'Folder'}),folder)),
+    el('button',{className:'primary',textContent:'Save',onclick:save}),
+    el('button',{textContent:'Cancel',onclick:back}));
+}
+// A folder's heading, with Rename and Delete folder.
+function folderRow(f,count){
+  if(!f)return el('div',{className:'day',textContent:'Bookmarks bar'});
+  const depth=f.split('/').length-1;
+  if(renaming===f){
+    const name=field(f,'Folder name');
+    const save=()=>{renaming=null;A('bm-folder-rename',{folder:f,name:name.value})};
+    keys(name,save,back);
+    setTimeout(()=>{name.focus();name.select()},0);
+    return el('div',{className:'day folder'},name,el('button',{className:'primary',textContent:'Save',onclick:save}),el('button',{textContent:'Cancel',onclick:back}));
+  }
+  const row=el('div',{className:'day folder'},el('span',{className:'grow',textContent:'📁 '+f.split('/').join(' › ')}),
+    el('button',{textContent:'Rename',onclick:()=>{renaming=f;editing=null;render(last)}}),
+    el('button',{className:'danger',textContent:'Delete folder',onclick:()=>{
+      if(confirm('Delete the folder “'+f+'” and the '+count+' bookmark'+(count===1?'':'s')+' in it?'))A('bm-folder-delete',{folder:f})}}));
+  row.style.paddingLeft=(depth*16)+'px';
+  return row;
+}
 function render(s){
+  last=s;
   const top=document.getElementById('tools');top.replaceChildren();
   for(const src of s.sources)top.append(el('button',{textContent:'Import from '+src.name,onclick:()=>A('bm-import',{from:src.id})}));
   top.append(el('label',{className:'inline'},el('input',{type:'checkbox',checked:s.bar,onchange:e=>A('set',{key:'bookmarksBar',value:e.target.checked})}),' Show bookmarks bar'));
   const n=document.getElementById('notice');n.textContent=s.notice;n.style.display=s.notice?'block':'none';
-  const list=document.getElementById('list');list.replaceChildren();
+  const list=document.getElementById('list');
+  const choices=el('datalist',{id:'folders'});for(const f of s.folders)choices.append(el('option',{value:f}));
+  list.replaceChildren(choices);
   if(!s.items.length){list.append(el('div',{className:'empty',textContent:'No bookmarks yet. Press Ctrl+D or the ☆ button to bookmark a page.'}));return}
-  let folder=null;
-  for(const b of [...s.items].sort((a,b)=>a.folder.localeCompare(b.folder))){
-    if(b.folder!==folder){folder=b.folder;list.append(el('div',{className:'day',textContent:folder||'Bookmarks bar'}))}
-    list.append(el('div',{className:'row'},
-      el('div',{className:'grow'},link(b.url,{className:'name',textContent:b.title||b.url,title:b.url}),el('div',{className:'sub',textContent:b.url})),
-      el('button',{textContent:'Rename',onclick:()=>{const t=prompt('Name',b.title);if(t!=null&&t.trim())A('bm-rename',{url:b.url,title:t})}}),
-      el('button',{className:'danger',textContent:'Delete',onclick:()=>A('bm-delete',{url:b.url})})));
+  // The bar first, then every folder (parents before their sub-folders), each with its bookmarks.
+  for(const f of ['',...s.folders]){
+    const direct=s.items.filter(b=>b.folder===f);
+    if(!f&&!direct.length)continue;
+    list.append(folderRow(f,s.items.filter(b=>b.folder===f||b.folder.startsWith(f+'/')).length));
+    for(const b of direct){
+      if(editing===b.url){list.append(editRow(b));continue}
+      list.append(el('div',{className:'row'},
+        el('div',{className:'grow'},link(b.url,{className:'name',textContent:b.title||b.url,title:b.url}),el('div',{className:'sub',textContent:b.url})),
+        el('button',{textContent:'Edit',onclick:()=>{editing=b.url;renaming=null;render(last)}}),
+        el('button',{className:'danger',textContent:'Delete',onclick:()=>{if(confirm('Delete the bookmark “'+(b.title||b.url)+'”?'))A('bm-delete',{url:b.url})}})));
+    }
   }
 }
 "#;
@@ -402,7 +449,7 @@ function renderNetwork(s){
   for(const p of s.dnsProviders)dns.append(el('option',{value:p.id,textContent:p.name}));
   dns.append(el('option',{value:'custom',textContent:'Custom…'}));
   dns.value=dnsMode;
-  out.push(row('Use secure DNS','Encrypts the lookups that turn site names into addresses, so people on your network can’t see or change them. If sites stop loading after choosing a provider, your network is probably blocking it: pick another one or Automatic.',dns));
+  out.push(row('Use secure DNS','Encrypts the lookups that turn site names into addresses, so people on your network can’t see or change them. Bare checks that a provider answers before switching to it.',dns));
   if(dnsMode==='custom'){
     const url=field(s.dnsCustom,'https://dns.example.com/dns-query');
     out.push(row('Custom provider','Must be an https:// DNS-over-HTTPS address.',url,el('button',{className:'primary',textContent:'Save',onclick:()=>{netDns=null;A('dns',{mode:'custom',url:url.value})}})));

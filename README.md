@@ -50,7 +50,7 @@ Or download **`BareSetup.exe`** from the [latest release](https://github.com/sai
 - **No bloat.** No accounts, sync, telemetry, news feed, shopping, AI assistant, translation or extension store.
 - **Ad and tracker blocking built in**, using the same filter lists and rule syntax as uBlock Origin.
 - **Signed automatic updates**, so security fixes reach users without them doing anything.
-- **Private by default.** HTTPS-only, third-party cookies blocked, notifications denied.
+- **Private by default.** HTTPS-only, third-party cookies blocked, notifications denied. Bare collects no data: see the [privacy policy](PRIVACY.md).
 
 ## Download
 
@@ -249,6 +249,7 @@ src/winres.rs     gives CEF's launcher Bare's icon and version (shared with xtas
 .github/workflows/cef-watch.yml  daily check for a newer Chromium engine (opens an issue)
 docs/screenshots/  the screenshots in this README
 SECURITY.md       how to report a vulnerability
+PRIVACY.md        privacy policy: what Bare stores, what it sends, how to delete it
 assets/           app icon, Mozilla Readability (Apache-2.0)
 data/             filter lists, update public key
 scripts/          refresh filter lists, regenerate icon
@@ -265,7 +266,7 @@ scripts/          refresh filter lists, regenerate icon
 ## Known limitations
 
 - **Proxies that need a username and password** aren't supported yet (there's no sign-in prompt).
-- **Secure DNS with a fixed provider** stops all browsing if your network blocks that provider (as Chrome does). Some networks block Cloudflare's and Quad9's; switch to another provider or Automatic.
+- **Secure DNS with a fixed provider** needs that provider to be reachable: with a fixed provider, Chromium never falls back to ordinary DNS. Bare sends it a test query before switching and keeps your current setting if it doesn't answer. If a network starts blocking it later, pages stop loading until you choose Automatic or another provider.
 - **Screen sharing** isn't supported yet (it needs a screen/window picker). Camera and microphone work.
 - **Videos in H.264 (`.mp4`) don't play.** Chromium builds for embedding leave out patented codecs; sites using WebM, VP9 or AV1 (YouTube included) work. Streaming services that need DRM (Netflix and similar) don't work either.
 - **Passwords:** sign-in forms inside embedded frames aren't captured. If Windows Hello isn't set up on the PC, saved passwords are shown without asking.

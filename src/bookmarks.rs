@@ -76,13 +76,97 @@ pub fn remove(url: &str) {
     });
 }
 
-pub fn rename(url: &str, title: &str) {
+/// "Work / Docs/ " -> "Work/Docs": folder paths without stray slashes or spaces.
+fn clean_folder(folder: &str) -> String {
+    folder.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// An address as typed in the edit form: web addresses get https:// if they have no scheme.
+/// `data:` pages are never allowed (bookmarklets, `javascript:`, are).
+fn clean_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if url.is_empty() {
+        return Err("A bookmark needs an address.".into());
+    }
+    if lower.starts_with("data:") {
+        return Err("data: addresses can\u{2019}t be bookmarked.".into());
+    }
+    if lower.contains("://") || lower.starts_with("javascript:") {
+        Ok(url.to_string())
+    } else {
+        Ok(format!("https://{url}"))
+    }
+}
+
+/// Changes a bookmark's name, address and folder ("" for the bookmarks bar, "Work/Docs" for a
+/// sub-folder).
+pub fn edit(url: &str, title: &str, new_url: &str, folder: &str) -> Result<(), String> {
+    let new_url = clean_url(new_url)?;
+    let folder = clean_folder(folder);
     with(|s| {
-        if let Some(b) = s.bookmarks.iter_mut().find(|b| b.url == url) {
-            b.title = title.trim().to_string();
-            s.save();
+        let i = s.bookmarks.iter().position(|b| b.url == url).ok_or("That bookmark no longer exists.")?;
+        if new_url != url && s.bookmarks.iter().any(|b| b.url == new_url) {
+            return Err("That address is already bookmarked.".to_string());
+        }
+        let b = &mut s.bookmarks[i];
+        b.title = if title.trim().is_empty() { new_url.clone() } else { title.trim().to_string() };
+        b.url = new_url;
+        b.folder = folder;
+        s.save();
+        Ok(())
+    })
+}
+
+/// Every folder path in use, with their parents ("Work" for "Work/Docs"), sorted.
+pub fn folders() -> Vec<String> {
+    let mut all = std::collections::BTreeSet::new();
+    with(|s| {
+        for b in &s.bookmarks {
+            let mut path = String::new();
+            for part in b.folder.split('/').filter(|p| !p.is_empty()) {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(part);
+                all.insert(path.clone());
+            }
         }
     });
+    all.into_iter().collect()
+}
+
+fn in_folder(folder: &str, path: &str) -> bool {
+    folder == path || folder.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Renames a folder (and the paths of its sub-folders). Renaming onto an existing folder
+/// merges the two.
+pub fn rename_folder(path: &str, new_name: &str) -> Result<(), String> {
+    let new_path = clean_folder(new_name);
+    if new_path.is_empty() {
+        return Err("A folder needs a name.".into());
+    }
+    with(|s| {
+        for b in s.bookmarks.iter_mut().filter(|b| in_folder(&b.folder, path)) {
+            b.folder = format!("{new_path}{}", &b.folder[path.len()..]);
+        }
+        s.save();
+    });
+    Ok(())
+}
+
+/// Deletes a folder, its sub-folders and every bookmark in them; returns how many bookmarks.
+pub fn delete_folder(path: &str) -> usize {
+    if path.is_empty() {
+        return 0;
+    }
+    with(|s| {
+        let before = s.bookmarks.len();
+        s.bookmarks.retain(|b| !in_folder(&b.folder, path));
+        s.save();
+        before - s.bookmarks.len()
+    })
 }
 
 /// Bookmarks matching what's typed in the address bar (title or address).
@@ -231,6 +315,38 @@ mod tests {
         let summary: Vec<(&str, &str)> = b.iter().map(|b| (b.title.as_str(), b.folder.as_str())).collect();
         assert_eq!(summary, vec![("GitHub", ""), ("Docs", "Work"), ("Wiki", "Work/Old-Archive"), ("News", "Other bookmarks")]);
         assert!(parse_chromium("not json").is_err());
+    }
+
+    #[test]
+    fn editing() {
+        let dir = std::env::temp_dir().join(format!("bare-bookmarks-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        init(&dir);
+        add("A", "https://a.test/");
+        add("B", "https://b.test/");
+        add("C", "https://c.test/");
+
+        // Edit name, address and folder; addresses without a scheme get https://.
+        edit("https://a.test/", " Alpha ", "a2.test/page", " Work / Docs/ ").unwrap();
+        let a = all().into_iter().find(|b| b.url == "https://a2.test/page").unwrap();
+        assert_eq!((a.title.as_str(), a.folder.as_str()), ("Alpha", "Work/Docs"));
+        assert!(edit("https://b.test/", "B", "https://c.test/", "").is_err(), "duplicate address");
+        assert!(edit("https://b.test/", "B", "data:text/html,x", "").is_err());
+        assert!(edit("https://gone.test/", "x", "https://x.test/", "").is_err());
+        edit("https://b.test/", "", "https://b.test/", "Work").unwrap();
+        assert_eq!(folders(), vec!["Work".to_string(), "Work/Docs".to_string()]);
+
+        // Renaming a folder moves its sub-folders too; deleting removes everything inside.
+        rename_folder("Work", "Job").unwrap();
+        assert_eq!(folders(), vec!["Job".to_string(), "Job/Docs".to_string()]);
+        assert!(rename_folder("Job", " / ").is_err());
+        assert_eq!(delete_folder("Job"), 2);
+        assert_eq!(all().len(), 1);
+        assert_eq!(delete_folder(""), 0);
+
+        init(&dir); // saved to disk
+        assert_eq!(all().iter().map(|b| b.url.as_str()).collect::<Vec<_>>(), vec!["https://c.test/"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
